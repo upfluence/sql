@@ -16,31 +16,45 @@ type queryer struct {
 	scope      *txScope
 }
 
-func (q *queryer) startStatement(ctx context.Context, method, query string) (context.Context, tracing.Span) {
-	return q.instrument.startStatement(q.scope.context(ctx), method, query)
+// startStatement starts the span of a statement and, outside of a
+// transaction, the wait for its connection.
+func (q *queryer) startStatement(ctx context.Context, method, query string) (context.Context, tracing.Span, *connWait) {
+	ctx, span := q.instrument.startStatement(q.scope.context(ctx), method, query)
+
+	if q.scope != nil {
+		return ctx, span, nil
+	}
+
+	ctx, wait := q.instrument.startConnWait(ctx)
+
+	return ctx, span, wait
 }
 
 func (q *queryer) Exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	ctx, span := q.startStatement(ctx, methodExec, query)
+	ctx, span, wait := q.startStatement(ctx, methodExec, query)
 	res, err := q.Queryer.Exec(ctx, query, args...)
 
+	wait.end(err)
 	endSpan(span, err)
 
 	return res, err //nolint:wrapcheck
 }
 
 func (q *queryer) QueryRow(ctx context.Context, query string, args ...any) sql.Scanner {
-	ctx, span := q.startStatement(ctx, methodQueryRow, query)
+	ctx, span, wait := q.startStatement(ctx, methodQueryRow, query)
 
 	return &scanner{
 		Scanner: q.Queryer.QueryRow(ctx, query, args...),
 		span:    span,
+		wait:    wait,
 	}
 }
 
 func (q *queryer) Query(ctx context.Context, query string, args ...any) (sql.Cursor, error) {
-	ctx, span := q.startStatement(ctx, methodQuery, query)
+	ctx, span, wait := q.startStatement(ctx, methodQuery, query)
 	rawCursor, err := q.Queryer.Query(ctx, query, args...)
+
+	wait.end(err)
 
 	if err != nil {
 		endSpan(span, err)

@@ -15,6 +15,18 @@
 // Errors set error.type to the same value as the status label of the stats
 // middleware. sql.ErrNoRows returned by the scanner of QueryRow is a regular
 // result, not an error.
+//
+// The time spent getting a connection from the pool shows when the driver
+// is wrapped as well, with Factory.WrapConnector, and WithConnectionWait is
+// set, as sqlutil.WithTracer does:
+//
+//	SELECT                          the statement, as seen by the caller
+//	└── db.client.connection.wait   until the driver gets the statement
+//	    └── db.client.connection.create   when a connection is opened for it
+//
+// The query itself runs during the rest of the statement span. The
+// statements of a transaction have no wait span since the transaction holds
+// its connection: the wait span is a child of the transaction span.
 package tracing
 
 import (
@@ -50,6 +62,11 @@ const (
 	outcomeRollback = "rollback"
 
 	txSpanName = "BEGIN"
+
+	// The span names match the OpenTelemetry connection metrics:
+	// db.client.connection.wait_time and db.client.connection.create_time.
+	connWaitSpanName   = "db.client.connection.wait"
+	connCreateSpanName = "db.client.connection.create"
 )
 
 type config struct {
@@ -57,6 +74,7 @@ type config struct {
 	nameFn      func(string, string) string
 	attrs       []record.Attribute
 	noQueryText bool
+	connWait    bool
 }
 
 // Option configures the factory.
@@ -98,33 +116,52 @@ func WithoutQueryText() Option {
 	return func(cfg *config) { cfg.noQueryText = true }
 }
 
-type factory struct {
+// WithConnectionWait adds a db.client.connection.wait span to the
+// statements and the transactions run outside of a transaction. The span
+// ends once the driver gets the call, which requires its connector to be
+// wrapped with Factory.WrapConnector: otherwise the span lasts as long as
+// the call.
+func WithConnectionWait() Option {
+	return func(cfg *config) { cfg.connWait = true }
+}
+
+var _ sql.MiddlewareFactory = (*Factory)(nil)
+
+// Factory wraps the databases and the driver connectors to create the spans.
+type Factory struct {
 	tracer tracing.Tracer
 	cfg    config
 }
 
 // NewFactory returns a factory creating the spans with tracer. When tracer
-// is nil or tracing.NoopTracer, the databases are left unwrapped.
-func NewFactory(tracer tracing.Tracer, opts ...Option) sql.MiddlewareFactory {
+// is nil or tracing.NoopTracer, the databases and the connectors are left
+// unwrapped.
+func NewFactory(tracer tracing.Tracer, opts ...Option) *Factory {
 	if tracer == nil {
 		tracer = tracing.NoopTracer
 	}
 
-	return &factory{tracer: tracer, cfg: newConfig(opts)}
+	return &Factory{tracer: tracer, cfg: newConfig(opts)}
 }
 
-func (f *factory) Wrap(rawDB sql.DB) sql.DB {
+// Wrap returns a database creating a span for each statement and
+// transaction.
+func (f *Factory) Wrap(rawDB sql.DB) sql.DB {
 	if f.tracer == tracing.NoopTracer {
 		return rawDB
 	}
 
-	ins := instrument{
-		tracer: f.tracer,
-		cfg:    f.cfg,
-		system: systemName(rawDB.Driver()),
+	return &db{
+		queryer: queryer{
+			Queryer:    rawDB,
+			instrument: f.instrument(rawDB.Driver()),
+		},
+		db: rawDB,
 	}
+}
 
-	return &db{queryer: queryer{Queryer: rawDB, instrument: ins}, db: rawDB}
+func (f *Factory) instrument(driver string) instrument {
+	return instrument{tracer: f.tracer, cfg: f.cfg, system: systemName(driver)}
 }
 
 type db struct {
@@ -143,10 +180,14 @@ func (d *db) BeginTx(ctx context.Context, opts sql.TxOptions) (sql.Tx, error) {
 	ctx, span := d.instrument.start(
 		ctx,
 		txSpanName,
+		record.KindClient,
 		record.String(attrMethod, methodBeginTx),
 	)
 
+	ctx, wait := d.instrument.startConnWait(ctx)
 	rawTx, err := d.db.BeginTx(ctx, opts)
+
+	wait.end(err)
 
 	if err != nil {
 		endSpan(span, err)
@@ -184,7 +225,20 @@ func (i instrument) startStatement(ctx context.Context, method, query string) (c
 		attrs = append(attrs, record.String(attrQueryText, query))
 	}
 
-	return i.start(ctx, i.spanName(method, op, query), attrs...)
+	return i.start(ctx, i.spanName(method, op, query), record.KindClient, attrs...)
+}
+
+// startConnWait starts the wait span, a child of the span carried by ctx,
+// when enabled. The returned context carries it for the driver to end it.
+func (i instrument) startConnWait(ctx context.Context) (context.Context, *connWait) {
+	if !i.cfg.connWait {
+		return ctx, nil
+	}
+
+	_, span := i.start(ctx, connWaitSpanName, record.KindInternal)
+	w := &connWait{span: span}
+
+	return context.WithValue(ctx, connWaitKey{}, w), w
 }
 
 func (i instrument) spanName(method, op, query string) string {
@@ -199,9 +253,9 @@ func (i instrument) spanName(method, op, query string) string {
 	return method
 }
 
-// start starts a client span with db.system.name followed by attrs and the
+// start starts a span with db.system.name followed by attrs and the
 // attributes of the config.
-func (i instrument) start(ctx context.Context, name string, attrs ...record.Attribute) (context.Context, tracing.Span) {
+func (i instrument) start(ctx context.Context, name string, kind record.Kind, attrs ...record.Attribute) (context.Context, tracing.Span) {
 	all := make([]record.Attribute, 0, len(attrs)+len(i.cfg.attrs)+1)
 
 	if i.system != "" {
@@ -214,7 +268,7 @@ func (i instrument) start(ctx context.Context, name string, attrs ...record.Attr
 	return i.tracer.Start(
 		ctx,
 		name,
-		tracing.WithKind(record.KindClient),
+		tracing.WithKind(kind),
 		tracing.WithAttributes(all...),
 	)
 }

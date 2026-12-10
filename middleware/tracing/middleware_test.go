@@ -103,6 +103,13 @@ func txSpan(outcome string, sc record.SpanContext) record.Span {
 	return newSpan("BEGIN", record.KindClient, sc, attrs...)
 }
 
+func waitSpan(sc, parent record.SpanContext) record.Span {
+	return withParent(
+		newSpan("db.client.connection.wait", record.KindInternal, sc),
+		parent,
+	)
+}
+
 func rowsAttribute(n int) record.Attribute {
 	return record.Int("db.response.returned_rows", n)
 }
@@ -490,6 +497,55 @@ func TestMiddleware(t *testing.T) {
 					statementSpan("exec", "UPDATE", updateQuery, spanContext(42, 2)),
 					remoteParent,
 				),
+			},
+		},
+		{
+			name:     "connection wait",
+			haveDB:   &static.DB{},
+			haveOpts: []Option{WithConnectionWait()},
+			haveCall: func(t *testing.T, db sql.DB) {
+				_, err := db.Exec(t.Context(), insertQuery, 42)
+
+				assert.NoError(t, err)
+			},
+			want: []record.Span{
+				insertSpan,
+				waitSpan(spanContext(1, 2), spanContext(1, 1)),
+			},
+		},
+		{
+			name: "connection wait error",
+			haveDB: &static.DB{
+				Queryer: static.Queryer{QueryRowScanner: static.Scanner{Err: testError{}}},
+			},
+			haveOpts: []Option{WithConnectionWait()},
+			haveCall: func(t *testing.T, db sql.DB) {
+				err := db.QueryRow(t.Context(), selectQuery, 42).Scan()
+
+				assert.Equal(t, testError{}, err)
+			},
+			want: []record.Span{
+				withError(queryRowSpan, "boom"),
+				withError(waitSpan(spanContext(1, 2), spanContext(1, 1)), "boom"),
+			},
+		},
+		{
+			name:     "connection wait of a transaction",
+			haveDB:   &static.DB{Tx: &static.Tx{}},
+			haveOpts: []Option{WithConnectionWait()},
+			haveCall: func(t *testing.T, db sql.DB) {
+				tx := beginTx(t, db)
+
+				assert.NoError(t, exec(t.Context(), tx))
+				assert.NoError(t, tx.Rollback())
+			},
+			want: []record.Span{
+				txSpan("rollback", spanContext(1, 1)),
+				withParent(
+					statementSpan("exec", "UPDATE", updateQuery, spanContext(1, 3)),
+					spanContext(1, 1),
+				),
+				waitSpan(spanContext(1, 2), spanContext(1, 1)),
 			},
 		},
 	} {

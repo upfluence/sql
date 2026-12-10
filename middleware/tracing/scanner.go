@@ -11,16 +11,19 @@ type scanner struct {
 	sql.Scanner
 
 	span tracing.Span
+	wait *connWait
 }
 
 func (s *scanner) Scan(vs ...any) error {
 	err := s.Scanner.Scan(vs...)
+	spanErr := err
 
 	if errors.Is(err, sql.ErrNoRows) {
-		endSpan(s.span, nil)
-	} else {
-		endSpan(s.span, err)
+		spanErr = nil
 	}
+
+	s.wait.end(spanErr)
+	endSpan(s.span, spanErr)
 
 	return err //nolint:wrapcheck
 }
