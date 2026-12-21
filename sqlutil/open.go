@@ -176,8 +176,9 @@ type dbInput struct {
 	maxLifetime  *time.Duration
 	maxIdleTime  *time.Duration
 
-	dbCallbacks []func(*stdsql.DB)
-	middlewares []sql.MiddlewareFactory
+	dbCallbacks          []func(*stdsql.DB)
+	middlewares          []sql.MiddlewareFactory
+	connectorMiddlewares []ConnectorMiddleware
 }
 
 func (i *dbInput) prepareDB(db *stdsql.DB) {
@@ -199,7 +200,7 @@ func (i *dbInput) prepareDB(db *stdsql.DB) {
 }
 
 func (i *dbInput) buildDB(p sqlparser.SQLParser) (sql.DB, error) {
-	var plainDB, err = stdsql.Open(i.driver, i.uri)
+	var plainDB, err = i.openStdDB()
 
 	if err != nil {
 		return nil, err
