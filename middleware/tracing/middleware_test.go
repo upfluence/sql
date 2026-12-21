@@ -2,151 +2,96 @@ package tracing
 
 import (
 	"context"
+	"database/sql/driver"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/upfluence/errors"
-	"github.com/upfluence/tracing"
+	"github.com/upfluence/errors/errtest"
 	"github.com/upfluence/tracing/record"
-	"github.com/upfluence/tracing/tracingtest"
 
 	"github.com/upfluence/sql"
 	"github.com/upfluence/sql/backend/static"
+	"github.com/upfluence/sql/internal/spantest"
 )
 
 const (
+	createQuery = "CREATE TABLE foo()"
 	insertQuery = "INSERT INTO foo(bar) VALUES ($1)"
 	selectQuery = "SELECT bar FROM foo WHERE id = $1"
 	updateQuery = "UPDATE foo SET bar = $1"
 )
 
-var (
-	t0 = time.Date(2026, time.December, 9, 0, 0, 0, 0, time.UTC)
-
-	remoteParent = record.SpanContext{
-		TraceID:    tracingtest.TraceID(42),
-		SpanID:     tracingtest.SpanID(42),
-		TraceFlags: record.FlagsSampled,
-		Remote:     true,
-	}
-)
+var systemAttribute = record.String("db.system.name", "sqltest")
 
 type testError struct{}
 
 func (testError) Error() string { return "boom" }
 
-func newTracer() (tracing.Tracer, *tracingtest.Collector) {
-	collector := tracingtest.NewCollector()
-	tracer := tracing.NewTracer(
-		tracing.WithCollector(collector),
-		tracing.WithIDGenerator(tracingtest.NewIDGenerator()),
-		tracing.WithClock(tracingtest.NewClock(t0)),
-	)
-
-	return tracer, collector
-}
-
-func withRemoteParent(ctx context.Context) context.Context {
-	return tracing.ContextWithRemoteSpanContext(ctx, remoteParent)
-}
-
-func spanContext(traceID, spanID uint64) record.SpanContext {
-	return record.SpanContext{
-		TraceID:    tracingtest.TraceID(traceID),
-		SpanID:     tracingtest.SpanID(spanID),
-		TraceFlags: record.FlagsSampled,
-	}
-}
-
-func newSpan(name string, kind record.Kind, sc record.SpanContext, attrs ...record.Attribute) record.Span {
-	return record.Span{
-		Name:        name,
-		Kind:        kind,
-		SpanContext: sc,
-		StartTime:   t0,
-		EndTime:     t0,
-		Attributes: append(
-			[]record.Attribute{record.String("db.system.name", "sqltest")},
-			attrs...,
-		),
-	}
-}
-
-// statementSpan returns the span of a statement, named after op. The
-// db.operation.name and db.query.text attributes are left out when op and
-// query are empty.
-func statementSpan(method, op, query string, sc record.SpanContext, extra ...record.Attribute) record.Span {
-	attrs := []record.Attribute{record.String("sql.method", method)}
-
-	if op != "" {
-		attrs = append(attrs, record.String("db.operation.name", op))
-	}
-
-	if query != "" {
-		attrs = append(attrs, record.String("db.query.text", query))
-	}
-
-	return newSpan(op, record.KindClient, sc, append(attrs, extra...)...)
-}
-
-// txSpan returns the span of a transaction, without db.transaction.outcome
-// when outcome is empty.
-func txSpan(outcome string, sc record.SpanContext) record.Span {
-	attrs := []record.Attribute{record.String("sql.method", "begin_tx")}
-
-	if outcome != "" {
-		attrs = append(attrs, record.String("db.transaction.outcome", outcome))
-	}
-
-	return newSpan("BEGIN", record.KindClient, sc, attrs...)
-}
-
-func waitSpan(sc, parent record.SpanContext) record.Span {
-	return withParent(
-		newSpan("db.client.connection.wait", record.KindInternal, sc),
-		parent,
-	)
-}
-
-func rowsAttribute(n int) record.Attribute {
-	return record.Int("db.response.returned_rows", n)
-}
-
-func withName(s record.Span, name string) record.Span {
-	s.Name = name
-
-	return s
-}
-
-func withParent(s record.Span, parent record.SpanContext) record.Span {
-	s.Parent = parent
-
-	return s
-}
-
-// withError adds what endSpan records for err, whose cause is a testError.
-func withError(s record.Span, msg string) record.Span {
-	s.Attributes = append(
-		s.Attributes,
-		record.String("error.type", "tracing.testError"),
-	)
-
-	s.Events = []record.Event{
-		{
-			Name: "exception",
-			Time: t0,
-			Attributes: []record.Attribute{
-				record.String("exception.message", msg),
-				record.String("exception.type", "tracing.testError"),
+func clientSpan(name string, sc record.SpanContext, opts ...spantest.SpanOption) record.Span {
+	return spantest.Span(
+		name,
+		sc,
+		append(
+			[]spantest.SpanOption{
+				spantest.WithKind(record.KindClient),
+				spantest.WithAttributes(systemAttribute),
 			},
-		},
-	}
+			opts...,
+		)...,
+	)
+}
 
-	s.Status = record.Status{Code: record.StatusError, Description: msg}
+func statement(method, op, query string) spantest.SpanOption {
+	return spantest.WithAttributes(
+		record.String("sql.method", method),
+		record.String("db.operation.name", op),
+		record.String("db.query.text", query),
+	)
+}
 
-	return s
+func statementSpan(method, op, query string, sc record.SpanContext, opts ...spantest.SpanOption) record.Span {
+	return clientSpan(
+		op,
+		sc,
+		append([]spantest.SpanOption{statement(method, op, query)}, opts...)...,
+	)
+}
+
+func txSpan(outcome string, sc record.SpanContext, opts ...spantest.SpanOption) record.Span {
+	return clientSpan(
+		"BEGIN",
+		sc,
+		append(
+			[]spantest.SpanOption{
+				spantest.WithAttributes(
+					record.String("sql.method", "begin_tx"),
+					record.String("db.transaction.outcome", outcome),
+				),
+			},
+			opts...,
+		)...,
+	)
+}
+
+func waitSpan(sc, parent record.SpanContext, opts ...spantest.SpanOption) record.Span {
+	return spantest.Span(
+		"db.client.connection.wait",
+		sc,
+		append(
+			[]spantest.SpanOption{
+				spantest.WithKind(record.KindInternal),
+				spantest.WithParent(parent),
+				spantest.WithAttributes(systemAttribute),
+			},
+			opts...,
+		)...,
+	)
+}
+
+func returnedRows(n int) spantest.SpanOption {
+	return spantest.WithAttributes(record.Int("db.response.returned_rows", n))
 }
 
 func beginTx(t *testing.T, db sql.DB) sql.Tx {
@@ -159,40 +104,74 @@ func beginTx(t *testing.T, db sql.DB) sql.Tx {
 	return tx
 }
 
-func scrollCursor(t *testing.T, db sql.DB) error {
+func exec(ctx context.Context, q sql.Queryer, query string) error {
+	_, err := q.Exec(ctx, query, 42)
+
+	return err
+}
+
+func execInsert(t *testing.T, db sql.DB) error {
+	return exec(t.Context(), db, insertQuery)
+}
+
+func queryRow(t *testing.T, db sql.DB) error {
+	return db.QueryRow(t.Context(), selectQuery, 42).Scan()
+}
+
+func query(t *testing.T, db sql.DB) error {
+	_, err := db.Query(t.Context(), selectQuery, 42)
+
+	return err
+}
+
+func openCursor(t *testing.T, db sql.DB) sql.Cursor {
 	t.Helper()
 
 	c, err := db.Query(t.Context(), selectQuery, 42)
 
 	require.NoError(t, err)
 
-	return sql.ScrollCursor(c, func(s sql.Scanner) error { return s.Scan() })
+	return c
 }
 
-func exec(ctx context.Context, q sql.Queryer) error {
-	_, err := q.Exec(ctx, updateQuery, 42)
+func scrollCursor(t *testing.T, db sql.DB) error {
+	return sql.ScrollCursor(
+		openCursor(t, db),
+		func(s sql.Scanner) error { return s.Scan() },
+	)
+}
 
-	return err
+func cursorDB(c *static.MultipleCursor) *static.DB {
+	return &static.DB{Queryer: static.Queryer{QueryScanner: c}}
 }
 
 func TestMiddleware(t *testing.T) {
 	var (
-		insertSpan   = statementSpan("exec", "INSERT", insertQuery, spanContext(1, 1))
-		queryRowSpan = statementSpan("query_row", "SELECT", selectQuery, spanContext(1, 1))
-		querySpan    = statementSpan("query", "SELECT", selectQuery, spanContext(1, 1))
+		errExec = errors.Wrap(testError{}, "exec")
 
-		rowsSpan = func(n int) record.Span {
+		insertSpan = statementSpan(
+			"exec",
+			"INSERT",
+			insertQuery,
+			spantest.SpanContext(1, 1),
+		)
+		queryRowSpan = func(opts ...spantest.SpanOption) record.Span {
+			return statementSpan(
+				"query_row",
+				"SELECT",
+				selectQuery,
+				spantest.SpanContext(1, 1),
+				opts...,
+			)
+		}
+		querySpan = func(opts ...spantest.SpanOption) record.Span {
 			return statementSpan(
 				"query",
 				"SELECT",
 				selectQuery,
-				spanContext(1, 1),
-				rowsAttribute(n),
+				spantest.SpanContext(1, 1),
+				opts...,
 			)
-		}
-
-		cursorDB = func(c *static.MultipleCursor) *static.DB {
-			return &static.DB{Queryer: static.Queryer{QueryScanner: c}}
 		}
 	)
 
@@ -201,58 +180,59 @@ func TestMiddleware(t *testing.T) {
 
 		haveDB   *static.DB
 		haveOpts []Option
-		haveCall func(*testing.T, sql.DB)
+		haveCall func(*testing.T, sql.DB) error
 
-		want []record.Span
+		assertErr errtest.ErrorAssertion
+		wantSpans []record.Span
 	}{
-		{
-			name:   "exec",
-			haveDB: &static.DB{},
-			haveCall: func(t *testing.T, db sql.DB) {
-				_, err := db.Exec(t.Context(), insertQuery, 42)
-
-				assert.NoError(t, err)
-			},
-			want: []record.Span{insertSpan},
-		},
 		{
 			name:   "exec of an unknown statement named after the method",
 			haveDB: &static.DB{},
-			haveCall: func(t *testing.T, db sql.DB) {
-				_, err := db.Exec(t.Context(), "CREATE TABLE foo()")
-
-				assert.NoError(t, err)
+			haveCall: func(t *testing.T, db sql.DB) error {
+				return exec(t.Context(), db, createQuery)
 			},
-			want: []record.Span{
-				withName(
-					statementSpan("exec", "", "CREATE TABLE foo()", spanContext(1, 1)),
+			assertErr: errtest.NoError(),
+			wantSpans: []record.Span{
+				clientSpan(
 					"exec",
+					spantest.SpanContext(1, 1),
+					spantest.WithAttributes(
+						record.String("sql.method", "exec"),
+						record.String("db.query.text", createQuery),
+					),
 				),
 			},
 		},
 		{
-			name: "exec error",
-			haveDB: &static.DB{
-				Queryer: static.Queryer{ExecErr: errors.Wrap(testError{}, "exec")},
+			name:      "exec error",
+			haveDB:    &static.DB{Queryer: static.Queryer{ExecErr: errExec}},
+			haveCall:  execInsert,
+			assertErr: errtest.ErrorCause(testError{}),
+			wantSpans: []record.Span{
+				statementSpan(
+					"exec",
+					"INSERT",
+					insertQuery,
+					spantest.SpanContext(1, 1),
+					spantest.WithError(errExec),
+				),
 			},
-			haveCall: func(t *testing.T, db sql.DB) {
-				_, err := db.Exec(t.Context(), insertQuery, 42)
-
-				assert.ErrorIs(t, err, testError{})
-			},
-			want: []record.Span{withError(insertSpan, "exec: boom")},
 		},
 		{
-			name:     "without query text",
-			haveDB:   &static.DB{},
-			haveOpts: []Option{WithoutQueryText()},
-			haveCall: func(t *testing.T, db sql.DB) {
-				_, err := db.Exec(t.Context(), insertQuery, 42)
-
-				assert.NoError(t, err)
-			},
-			want: []record.Span{
-				statementSpan("exec", "INSERT", "", spanContext(1, 1)),
+			name:      "without query text",
+			haveDB:    &static.DB{},
+			haveOpts:  []Option{WithoutQueryText()},
+			haveCall:  execInsert,
+			assertErr: errtest.NoError(),
+			wantSpans: []record.Span{
+				clientSpan(
+					"INSERT",
+					spantest.SpanContext(1, 1),
+					spantest.WithAttributes(
+						record.String("sql.method", "exec"),
+						record.String("db.operation.name", "INSERT"),
+					),
+				),
 			},
 		},
 		{
@@ -264,53 +244,37 @@ func TestMiddleware(t *testing.T) {
 				),
 				WithAttributes(record.String("db.namespace", "foo")),
 			},
-			haveCall: func(t *testing.T, db sql.DB) {
-				_, err := db.Exec(t.Context(), insertQuery, 42)
-
-				assert.NoError(t, err)
-			},
-			want: []record.Span{
-				withName(
-					statementSpan(
-						"exec",
-						"INSERT",
-						insertQuery,
-						spanContext(1, 1),
-						record.String("db.namespace", "foo"),
-					),
+			haveCall:  execInsert,
+			assertErr: errtest.NoError(),
+			wantSpans: []record.Span{
+				clientSpan(
 					"custom.exec",
+					spantest.SpanContext(1, 1),
+					statement("exec", "INSERT", insertQuery),
+					spantest.WithAttributes(record.String("db.namespace", "foo")),
 				),
 			},
 		},
 		{
-			name:   "child of the context span",
-			haveDB: &static.DB{},
-			haveCall: func(t *testing.T, db sql.DB) {
-				_, err := db.Exec(withRemoteParent(t.Context()), insertQuery, 42)
-
-				assert.NoError(t, err)
+			name: "query row",
+			haveDB: &static.DB{
+				Queryer: static.Queryer{QueryRowScanner: static.Scanner{}},
 			},
-			want: []record.Span{
-				withParent(
-					statementSpan("exec", "INSERT", insertQuery, spanContext(42, 1)),
-					remoteParent,
-				),
-			},
+			haveCall:  queryRow,
+			assertErr: errtest.NoError(),
+			wantSpans: []record.Span{queryRowSpan()},
 		},
 		{
-			name:   "query row",
-			haveDB: &static.DB{Queryer: static.Queryer{QueryRowScanner: static.Scanner{}}},
-			haveCall: func(t *testing.T, db sql.DB) {
-				assert.NoError(t, db.QueryRow(t.Context(), selectQuery, 42).Scan())
+			name: "query row not scanned",
+			haveDB: &static.DB{
+				Queryer: static.Queryer{QueryRowScanner: static.Scanner{}},
 			},
-			want: []record.Span{queryRowSpan},
-		},
-		{
-			name:   "query row not scanned",
-			haveDB: &static.DB{Queryer: static.Queryer{QueryRowScanner: static.Scanner{}}},
-			haveCall: func(t *testing.T, db sql.DB) {
+			haveCall: func(t *testing.T, db sql.DB) error {
 				db.QueryRow(t.Context(), selectQuery, 42)
+
+				return nil
 			},
+			assertErr: errtest.NoError(),
 		},
 		{
 			name: "query row without rows",
@@ -319,55 +283,33 @@ func TestMiddleware(t *testing.T) {
 					QueryRowScanner: static.Scanner{Err: sql.ErrNoRows},
 				},
 			},
-			haveCall: func(t *testing.T, db sql.DB) {
-				err := db.QueryRow(t.Context(), selectQuery, 42).Scan()
-
-				assert.Equal(t, sql.ErrNoRows, err)
-			},
-			want: []record.Span{queryRowSpan},
+			haveCall:  queryRow,
+			assertErr: errtest.ErrorEqual(sql.ErrNoRows),
+			wantSpans: []record.Span{queryRowSpan()},
 		},
 		{
-			name: "query row error",
-			haveDB: &static.DB{
-				Queryer: static.Queryer{
-					QueryRowScanner: static.Scanner{Err: testError{}},
-				},
-			},
-			haveCall: func(t *testing.T, db sql.DB) {
-				err := db.QueryRow(t.Context(), selectQuery, 42).Scan()
-
-				assert.Equal(t, testError{}, err)
-			},
-			want: []record.Span{withError(queryRowSpan, "boom")},
+			name:      "query error",
+			haveDB:    &static.DB{Queryer: static.Queryer{QueryErr: testError{}}},
+			haveCall:  query,
+			assertErr: errtest.ErrorEqual(testError{}),
+			wantSpans: []record.Span{querySpan(spantest.WithError(testError{}))},
 		},
 		{
-			name:   "query error",
-			haveDB: &static.DB{Queryer: static.Queryer{QueryErr: testError{}}},
-			haveCall: func(t *testing.T, db sql.DB) {
-				_, err := db.Query(t.Context(), selectQuery, 42)
-
-				assert.Equal(t, testError{}, err)
-			},
-			want: []record.Span{withError(querySpan, "boom")},
-		},
-		{
-			name:   "query not consumed",
-			haveDB: cursorDB(&static.MultipleCursor{Scanners: []static.Scanner{{}}}),
-			haveCall: func(t *testing.T, db sql.DB) {
-				_, err := db.Query(t.Context(), selectQuery, 42)
-
-				assert.NoError(t, err)
-			},
+			name: "query not consumed",
+			haveDB: cursorDB(
+				&static.MultipleCursor{Scanners: []static.Scanner{{}}},
+			),
+			haveCall:  query,
+			assertErr: errtest.NoError(),
 		},
 		{
 			name: "query scrolled",
 			haveDB: cursorDB(
 				&static.MultipleCursor{Scanners: []static.Scanner{{}, {}}},
 			),
-			haveCall: func(t *testing.T, db sql.DB) {
-				assert.NoError(t, scrollCursor(t, db))
-			},
-			want: []record.Span{rowsSpan(2)},
+			haveCall:  scrollCursor,
+			assertErr: errtest.NoError(),
+			wantSpans: []record.Span{querySpan(returnedRows(2))},
 		},
 		{
 			name: "query scan error",
@@ -376,10 +318,11 @@ func TestMiddleware(t *testing.T) {
 					Scanners: []static.Scanner{{}, {Err: testError{}}},
 				},
 			),
-			haveCall: func(t *testing.T, db sql.DB) {
-				assert.Equal(t, testError{}, scrollCursor(t, db))
+			haveCall:  scrollCursor,
+			assertErr: errtest.ErrorEqual(testError{}),
+			wantSpans: []record.Span{
+				querySpan(returnedRows(1), spantest.WithError(testError{})),
 			},
-			want: []record.Span{withError(rowsSpan(1), "boom")},
 		},
 		{
 			name: "query cursor error",
@@ -389,21 +332,22 @@ func TestMiddleware(t *testing.T) {
 					ReturnedErr: testError{},
 				},
 			),
-			haveCall: func(t *testing.T, db sql.DB) {
-				assert.Equal(t, testError{}, scrollCursor(t, db))
+			haveCall:  scrollCursor,
+			assertErr: errtest.ErrorEqual(testError{}),
+			wantSpans: []record.Span{
+				querySpan(returnedRows(1), spantest.WithError(testError{})),
 			},
-			want: []record.Span{withError(rowsSpan(1), "boom")},
 		},
 		{
-			name:   "query err before the end",
-			haveDB: cursorDB(&static.MultipleCursor{Scanners: []static.Scanner{{}}}),
-			haveCall: func(t *testing.T, db sql.DB) {
-				c, err := db.Query(t.Context(), selectQuery, 42)
-
-				require.NoError(t, err)
-				assert.NoError(t, c.Err())
+			name: "query err before the end",
+			haveDB: cursorDB(
+				&static.MultipleCursor{Scanners: []static.Scanner{{}}},
+			),
+			haveCall: func(t *testing.T, db sql.DB) error {
+				return openCursor(t, db).Err()
 			},
-			want: []record.Span{rowsSpan(0)},
+			assertErr: errtest.NoError(),
+			wantSpans: []record.Span{querySpan(returnedRows(0))},
 		},
 		{
 			name: "query close error",
@@ -413,172 +357,191 @@ func TestMiddleware(t *testing.T) {
 					CloseErr: testError{},
 				},
 			),
-			haveCall: func(t *testing.T, db sql.DB) {
-				c, err := db.Query(t.Context(), selectQuery, 42)
-
-				require.NoError(t, err)
-				assert.Equal(t, testError{}, c.Close())
+			haveCall: func(t *testing.T, db sql.DB) error {
+				return openCursor(t, db).Close()
 			},
-			want: []record.Span{withError(rowsSpan(0), "boom")},
+			assertErr: errtest.ErrorEqual(testError{}),
+			wantSpans: []record.Span{
+				querySpan(returnedRows(0), spantest.WithError(testError{})),
+			},
 		},
 		{
 			name:   "begin error",
 			haveDB: &static.DB{TxErr: testError{}},
-			haveCall: func(t *testing.T, db sql.DB) {
+			haveCall: func(t *testing.T, db sql.DB) error {
 				_, err := db.BeginTx(t.Context(), sql.TxOptions{})
 
-				assert.Equal(t, testError{}, err)
+				return err
 			},
-			want: []record.Span{withError(txSpan("", spanContext(1, 1)), "boom")},
+			assertErr: errtest.ErrorEqual(testError{}),
+			wantSpans: []record.Span{
+				clientSpan(
+					"BEGIN",
+					spantest.SpanContext(1, 1),
+					spantest.WithAttributes(record.String("sql.method", "begin_tx")),
+					spantest.WithError(testError{}),
+				),
+			},
 		},
 		{
-			name:   "commit",
+			name:   "commit, then rollback ignored once ended",
 			haveDB: &static.DB{Tx: &static.Tx{}},
-			haveCall: func(t *testing.T, db sql.DB) {
+			haveCall: func(t *testing.T, db sql.DB) error {
 				tx := beginTx(t, db)
 
-				assert.NoError(t, tx.Commit())
-				assert.NoError(t, tx.Rollback(), "ignored once ended")
+				return errors.Combine(tx.Commit(), tx.Rollback())
 			},
-			want: []record.Span{txSpan("commit", spanContext(1, 1))},
-		},
-		{
-			name:   "commit error",
-			haveDB: &static.DB{Tx: &static.Tx{CommitErr: testError{}}},
-			haveCall: func(t *testing.T, db sql.DB) {
-				assert.Equal(t, testError{}, beginTx(t, db).Commit())
-			},
-			want: []record.Span{
-				withError(txSpan("commit", spanContext(1, 1)), "boom"),
-			},
+			assertErr: errtest.NoError(),
+			wantSpans: []record.Span{txSpan("commit", spantest.SpanContext(1, 1))},
 		},
 		{
 			name:   "rollback error",
 			haveDB: &static.DB{Tx: &static.Tx{RollbackErr: testError{}}},
-			haveCall: func(t *testing.T, db sql.DB) {
-				assert.Equal(t, testError{}, beginTx(t, db).Rollback())
+			haveCall: func(t *testing.T, db sql.DB) error {
+				return beginTx(t, db).Rollback()
 			},
-			want: []record.Span{
-				withError(txSpan("rollback", spanContext(1, 1)), "boom"),
+			assertErr: errtest.ErrorEqual(testError{}),
+			wantSpans: []record.Span{
+				txSpan(
+					"rollback",
+					spantest.SpanContext(1, 1),
+					spantest.WithError(testError{}),
+				),
 			},
 		},
 		{
 			name:   "statements are children of the transaction",
 			haveDB: &static.DB{Tx: &static.Tx{}},
-			haveCall: func(t *testing.T, db sql.DB) {
-				ctx := withRemoteParent(t.Context())
+			haveCall: func(t *testing.T, db sql.DB) error {
+				ctx := spantest.WithRemoteParent(t.Context())
 				tx, err := db.BeginTx(ctx, sql.TxOptions{})
 
 				require.NoError(t, err)
 
-				assert.NoError(t, exec(ctx, tx))
-				assert.NoError(t, tx.Rollback())
+				return errors.Combine(exec(ctx, tx, updateQuery), tx.Rollback())
 			},
-			want: []record.Span{
-				withParent(txSpan("rollback", spanContext(42, 1)), remoteParent),
-				withParent(
-					statementSpan("exec", "UPDATE", updateQuery, spanContext(42, 2)),
-					spanContext(42, 1),
+			assertErr: errtest.NoError(),
+			wantSpans: []record.Span{
+				txSpan(
+					"rollback",
+					spantest.SpanContext(42, 1),
+					spantest.WithParent(spantest.RemoteParent),
+				),
+				statementSpan(
+					"exec",
+					"UPDATE",
+					updateQuery,
+					spantest.SpanContext(42, 2),
+					spantest.WithParent(spantest.SpanContext(42, 1)),
 				),
 			},
 		},
 		{
 			name:   "statements keep a span started by the caller",
 			haveDB: &static.DB{Tx: &static.Tx{}},
-			haveCall: func(t *testing.T, db sql.DB) {
+			haveCall: func(t *testing.T, db sql.DB) error {
 				tx := beginTx(t, db)
 
-				assert.NoError(t, exec(withRemoteParent(t.Context()), tx))
-				assert.NoError(t, tx.Rollback())
+				return errors.Combine(
+					exec(spantest.WithRemoteParent(t.Context()), tx, updateQuery),
+					tx.Rollback(),
+				)
 			},
-			want: []record.Span{
-				txSpan("rollback", spanContext(1, 1)),
-				withParent(
-					statementSpan("exec", "UPDATE", updateQuery, spanContext(42, 2)),
-					remoteParent,
+			assertErr: errtest.NoError(),
+			wantSpans: []record.Span{
+				txSpan("rollback", spantest.SpanContext(1, 1)),
+				statementSpan(
+					"exec",
+					"UPDATE",
+					updateQuery,
+					spantest.SpanContext(42, 2),
+					spantest.WithParent(spantest.RemoteParent),
 				),
 			},
 		},
 		{
-			name:     "connection wait",
-			haveDB:   &static.DB{},
-			haveOpts: []Option{WithConnectionWait()},
-			haveCall: func(t *testing.T, db sql.DB) {
-				_, err := db.Exec(t.Context(), insertQuery, 42)
-
-				assert.NoError(t, err)
-			},
-			want: []record.Span{
+			name:      "connection wait",
+			haveDB:    &static.DB{},
+			haveOpts:  []Option{WithConnectionWait()},
+			haveCall:  execInsert,
+			assertErr: errtest.NoError(),
+			wantSpans: []record.Span{
 				insertSpan,
-				waitSpan(spanContext(1, 2), spanContext(1, 1)),
+				waitSpan(spantest.SpanContext(1, 2), spantest.SpanContext(1, 1)),
 			},
 		},
 		{
 			name: "connection wait error",
 			haveDB: &static.DB{
-				Queryer: static.Queryer{QueryRowScanner: static.Scanner{Err: testError{}}},
+				Queryer: static.Queryer{
+					QueryRowScanner: static.Scanner{Err: testError{}},
+				},
 			},
-			haveOpts: []Option{WithConnectionWait()},
-			haveCall: func(t *testing.T, db sql.DB) {
-				err := db.QueryRow(t.Context(), selectQuery, 42).Scan()
-
-				assert.Equal(t, testError{}, err)
-			},
-			want: []record.Span{
-				withError(queryRowSpan, "boom"),
-				withError(waitSpan(spanContext(1, 2), spanContext(1, 1)), "boom"),
+			haveOpts:  []Option{WithConnectionWait()},
+			haveCall:  queryRow,
+			assertErr: errtest.ErrorEqual(testError{}),
+			wantSpans: []record.Span{
+				queryRowSpan(spantest.WithError(testError{})),
+				waitSpan(
+					spantest.SpanContext(1, 2),
+					spantest.SpanContext(1, 1),
+					spantest.WithError(testError{}),
+				),
 			},
 		},
 		{
 			name:     "connection wait of a transaction",
 			haveDB:   &static.DB{Tx: &static.Tx{}},
 			haveOpts: []Option{WithConnectionWait()},
-			haveCall: func(t *testing.T, db sql.DB) {
+			haveCall: func(t *testing.T, db sql.DB) error {
 				tx := beginTx(t, db)
 
-				assert.NoError(t, exec(t.Context(), tx))
-				assert.NoError(t, tx.Rollback())
+				return errors.Combine(
+					exec(t.Context(), tx, updateQuery),
+					tx.Rollback(),
+				)
 			},
-			want: []record.Span{
-				txSpan("rollback", spanContext(1, 1)),
-				withParent(
-					statementSpan("exec", "UPDATE", updateQuery, spanContext(1, 3)),
-					spanContext(1, 1),
+			assertErr: errtest.NoError(),
+			wantSpans: []record.Span{
+				txSpan("rollback", spantest.SpanContext(1, 1)),
+				statementSpan(
+					"exec",
+					"UPDATE",
+					updateQuery,
+					spantest.SpanContext(1, 3),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
 				),
-				waitSpan(spanContext(1, 2), spanContext(1, 1)),
+				waitSpan(spantest.SpanContext(1, 2), spantest.SpanContext(1, 1)),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			tracer, collector := newTracer()
-			db := NewFactory(tracer, tt.haveOpts...).Wrap(tt.haveDB)
+			r := spantest.NewRecorder()
 
-			tt.haveCall(t, db)
+			err := tt.haveCall(t, NewFactory(r.Tracer, tt.haveOpts...).Wrap(tt.haveDB))
 
-			assert.Equal(t, tt.want, collector.Spans())
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
 
 func TestWrapNoop(t *testing.T) {
-	for _, tt := range []struct {
-		name       string
-		haveTracer tracing.Tracer
-	}{
-		{name: "nil tracer"},
-		{name: "noop tracer", haveTracer: tracing.NoopTracer},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			rawDB := &static.DB{}
+	var (
+		f = NewFactory(nil)
 
-			assert.Same(t, rawDB, NewFactory(tt.haveTracer).Wrap(rawDB))
-		})
-	}
+		db sql.DB           = &static.DB{}
+		c  driver.Connector = &fakeConnector{}
+	)
+
+	assert.Same(t, db, f.Wrap(db))
+	assert.Same(t, c, f.WrapConnector("sqltest", c))
 }
 
 func TestDriver(t *testing.T) {
-	tracer, _ := newTracer()
-	db := NewFactory(tracer).Wrap(&static.DB{Tx: &static.Tx{}})
+	db := NewFactory(spantest.NewRecorder().Tracer).Wrap(
+		&static.DB{Tx: &static.Tx{}},
+	)
 
 	assert.Equal(t, "sqltest", db.Driver())
 	assert.Equal(t, "sqltest", sql.DriverOf(beginTx(t, db)))

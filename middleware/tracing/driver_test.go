@@ -3,13 +3,18 @@ package tracing
 import (
 	"context"
 	"database/sql/driver"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/upfluence/errors"
+	"github.com/upfluence/errors/errtest"
 	"github.com/upfluence/tracing"
 	"github.com/upfluence/tracing/record"
+	"github.com/upfluence/tracing/tracingtest"
+
+	"github.com/upfluence/sql/internal/spantest"
 )
 
 // legacyConn only implements driver.Conn.
@@ -51,38 +56,67 @@ func (fullConn) Ping(context.Context) error               { return testError{} }
 type fakeConnector struct {
 	driver.Connector
 
-	conn   driver.Conn
-	err    error
-	closed bool
+	conn       driver.Conn
+	connectErr error
+	closeErr   error
+	closed     bool
 }
 
 func (c *fakeConnector) Connect(context.Context) (driver.Conn, error) {
-	return c.conn, c.err
+	return c.conn, c.connectErr
 }
 
 func (c *fakeConnector) Close() error {
 	c.closed = true
 
-	return nil
+	return c.closeErr
 }
 
-func TestWrapConnectorNoop(t *testing.T) {
-	c := &fakeConnector{}
-
-	assert.Same(t, c, NewFactory(nil).WrapConnector("sqltest", c))
+// nonCloserConnector is a connector which is not an io.Closer.
+type nonCloserConnector struct {
+	driver.Connector
 }
 
 func TestConnectorClose(t *testing.T) {
-	var (
-		tracer, _ = newTracer()
-		c         = &fakeConnector{}
-	)
+	for _, tt := range []struct {
+		name string
 
-	dc, ok := NewFactory(tracer).WrapConnector("sqltest", c).(*connector)
+		haveConnector driver.Connector
 
-	require.True(t, ok)
-	require.NoError(t, dc.Close())
-	assert.True(t, c.closed)
+		wantConnector driver.Connector
+		assertErr     errtest.ErrorAssertion
+	}{
+		{
+			name:          "closer",
+			haveConnector: &fakeConnector{},
+			wantConnector: &fakeConnector{closed: true},
+			assertErr:     errtest.NoError(),
+		},
+		{
+			name:          "closer error",
+			haveConnector: &fakeConnector{closeErr: testError{}},
+			wantConnector: &fakeConnector{closeErr: testError{}, closed: true},
+			assertErr:     errtest.ErrorEqual(testError{}),
+		},
+		{
+			name:          "not a closer",
+			haveConnector: nonCloserConnector{},
+			wantConnector: nonCloserConnector{},
+			assertErr:     errtest.NoError(),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, ok := NewFactory(spantest.NewRecorder().Tracer).
+				WrapConnector("sqltest", tt.haveConnector).(io.Closer)
+
+			require.True(t, ok)
+
+			err := c.Close()
+
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.wantConnector, tt.haveConnector)
+		})
+	}
 }
 
 func TestConnectorConnect(t *testing.T) {
@@ -90,26 +124,22 @@ func TestConnectorConnect(t *testing.T) {
 		errConnect = errors.Wrap(testError{}, "connect")
 		wrapped    = &conn{contextConn: fullConn{}}
 
-		waitParent = func() record.SpanContext {
-			sc := spanContext(42, 99)
+		waitParent = record.SpanContext{
+			TraceID:    tracingtest.TraceID(42),
+			SpanID:     tracingtest.SpanID(99),
+			TraceFlags: record.FlagsSampled,
+			Remote:     true,
+		}
 
-			sc.Remote = true
-
-			return sc
-		}()
-
-		createSpan = func(parent record.SpanContext) record.Span {
-			return withParent(
-				newSpan(
-					"db.client.connection.create",
-					record.KindClient,
-					spanContext(42, 1),
-				),
-				parent,
+		createSpan = func(parent record.SpanContext, opts ...spantest.SpanOption) record.Span {
+			return clientSpan(
+				"db.client.connection.create",
+				spantest.SpanContext(42, 1),
+				append([]spantest.SpanOption{spantest.WithParent(parent)}, opts...)...,
 			)
 		}
 
-		withWait = func(ended bool) func(context.Context) context.Context {
+		withWait = func(ended bool) spantest.ContextFunc {
 			return func(ctx context.Context) context.Context {
 				w := &connWait{
 					span: tracing.SpanFromContext(
@@ -119,7 +149,11 @@ func TestConnectorConnect(t *testing.T) {
 
 				w.ended.Store(ended)
 
-				return context.WithValue(withRemoteParent(ctx), connWaitKey{}, w)
+				return context.WithValue(
+					spantest.WithRemoteParent(ctx),
+					connWaitKey{},
+					w,
+				)
 			}
 		}
 	)
@@ -127,67 +161,68 @@ func TestConnectorConnect(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 
-		haveCtx  func(context.Context) context.Context
-		haveConn driver.Conn
-		haveErr  error
+		haveContext    spantest.ContextFunc
+		haveConn       driver.Conn
+		haveConnectErr error
 
-		wantConn driver.Conn
-		want     []record.Span
+		wantConn  driver.Conn
+		assertErr errtest.ErrorAssertion
+		wantSpans []record.Span
 	}{
-		{name: "without span", haveConn: fullConn{}, wantConn: wrapped},
 		{
-			name:     "child of the context span",
-			haveCtx:  withRemoteParent,
-			haveConn: fullConn{},
-			wantConn: wrapped,
-			want:     []record.Span{createSpan(remoteParent)},
+			name:        "without span",
+			haveContext: spantest.NoParentSpan,
+			haveConn:    fullConn{},
+			wantConn:    wrapped,
+			assertErr:   errtest.NoError(),
 		},
 		{
-			name:     "child of the wait span",
-			haveCtx:  withWait(false),
-			haveConn: fullConn{},
-			wantConn: wrapped,
-			want:     []record.Span{createSpan(waitParent)},
+			name:        "child of the wait span",
+			haveContext: withWait(false),
+			haveConn:    fullConn{},
+			wantConn:    wrapped,
+			assertErr:   errtest.NoError(),
+			wantSpans:   []record.Span{createSpan(waitParent)},
 		},
 		{
-			name:     "child of the context span once the wait ended",
-			haveCtx:  withWait(true),
-			haveConn: fullConn{},
-			wantConn: wrapped,
-			want:     []record.Span{createSpan(remoteParent)},
+			name:        "child of the context span once the wait ended",
+			haveContext: withWait(true),
+			haveConn:    fullConn{},
+			wantConn:    wrapped,
+			assertErr:   errtest.NoError(),
+			wantSpans:   []record.Span{createSpan(spantest.RemoteParent)},
 		},
 		{
-			name:     "connection without context methods",
-			haveConn: legacyConn{},
-			wantConn: legacyConn{},
+			name:        "connection without context methods",
+			haveContext: spantest.NoParentSpan,
+			haveConn:    legacyConn{},
+			wantConn:    legacyConn{},
+			assertErr:   errtest.NoError(),
 		},
 		{
-			name:    "connect error",
-			haveCtx: withRemoteParent,
-			haveErr: errConnect,
-			want:    []record.Span{withError(createSpan(remoteParent), "connect: boom")},
+			name:           "connect error",
+			haveContext:    spantest.WithRemoteParent,
+			haveConnectErr: errConnect,
+			assertErr:      errtest.ErrorEqual(errConnect),
+			wantSpans: []record.Span{
+				createSpan(spantest.RemoteParent, spantest.WithError(errConnect)),
+			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var (
-				ctx               = t.Context()
-				tracer, collector = newTracer()
+				r = spantest.NewRecorder()
+				c = NewFactory(r.Tracer).WrapConnector(
+					"sqltest",
+					&fakeConnector{conn: tt.haveConn, connectErr: tt.haveConnectErr},
+				)
 			)
 
-			if tt.haveCtx != nil {
-				ctx = tt.haveCtx(ctx)
-			}
+			dc, err := c.Connect(tt.haveContext(t.Context()))
 
-			c := NewFactory(tracer).WrapConnector(
-				"sqltest",
-				&fakeConnector{conn: tt.haveConn, err: tt.haveErr},
-			)
-
-			dc, err := c.Connect(ctx)
-
-			assert.Equal(t, tt.haveErr, err)
+			tt.assertErr.Assert(t, err)
 			assert.Equal(t, tt.wantConn, dc)
-			assert.Equal(t, tt.want, collector.Spans())
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
@@ -200,7 +235,7 @@ func TestConn(t *testing.T) {
 		haveCall func(context.Context, *conn) (any, error)
 
 		want          any
-		wantErr       error
+		assertErr     errtest.ErrorAssertion
 		wantWaitEnded bool
 	}{
 		{
@@ -209,7 +244,7 @@ func TestConn(t *testing.T) {
 			haveCall: func(ctx context.Context, c *conn) (any, error) {
 				return c.ExecContext(ctx, insertQuery, nil)
 			},
-			wantErr:       testError{},
+			assertErr:     errtest.ErrorEqual(testError{}),
 			wantWaitEnded: true,
 		},
 		{
@@ -218,7 +253,7 @@ func TestConn(t *testing.T) {
 			haveCall: func(ctx context.Context, c *conn) (any, error) {
 				return c.QueryContext(ctx, selectQuery, nil)
 			},
-			wantErr:       testError{},
+			assertErr:     errtest.ErrorEqual(testError{}),
 			wantWaitEnded: true,
 		},
 		{
@@ -227,7 +262,7 @@ func TestConn(t *testing.T) {
 			haveCall: func(ctx context.Context, c *conn) (any, error) {
 				return c.PrepareContext(ctx, selectQuery)
 			},
-			wantErr:       testError{},
+			assertErr:     errtest.ErrorEqual(testError{}),
 			wantWaitEnded: true,
 		},
 		{
@@ -236,7 +271,7 @@ func TestConn(t *testing.T) {
 			haveCall: func(ctx context.Context, c *conn) (any, error) {
 				return c.BeginTx(ctx, driver.TxOptions{})
 			},
-			wantErr:       testError{},
+			assertErr:     errtest.ErrorEqual(testError{}),
 			wantWaitEnded: true,
 		},
 		{
@@ -245,7 +280,7 @@ func TestConn(t *testing.T) {
 			haveCall: func(ctx context.Context, c *conn) (any, error) {
 				return nil, c.ResetSession(ctx)
 			},
-			wantErr: testError{},
+			assertErr: errtest.ErrorEqual(testError{}),
 		},
 		{
 			name:     "reset session fallback",
@@ -253,6 +288,7 @@ func TestConn(t *testing.T) {
 			haveCall: func(ctx context.Context, c *conn) (any, error) {
 				return nil, c.ResetSession(ctx)
 			},
+			assertErr: errtest.NoError(),
 		},
 		{
 			name:     "is valid",
@@ -260,7 +296,8 @@ func TestConn(t *testing.T) {
 			haveCall: func(_ context.Context, c *conn) (any, error) {
 				return c.IsValid(), nil
 			},
-			want: false,
+			want:      false,
+			assertErr: errtest.NoError(),
 		},
 		{
 			name:     "is valid fallback",
@@ -268,7 +305,8 @@ func TestConn(t *testing.T) {
 			haveCall: func(_ context.Context, c *conn) (any, error) {
 				return c.IsValid(), nil
 			},
-			want: true,
+			want:      true,
+			assertErr: errtest.NoError(),
 		},
 		{
 			name:     "check named value",
@@ -276,7 +314,7 @@ func TestConn(t *testing.T) {
 			haveCall: func(_ context.Context, c *conn) (any, error) {
 				return nil, c.CheckNamedValue(&driver.NamedValue{})
 			},
-			wantErr: testError{},
+			assertErr: errtest.ErrorEqual(testError{}),
 		},
 		{
 			name:     "check named value skipped",
@@ -284,7 +322,7 @@ func TestConn(t *testing.T) {
 			haveCall: func(_ context.Context, c *conn) (any, error) {
 				return nil, c.CheckNamedValue(&driver.NamedValue{})
 			},
-			wantErr: driver.ErrSkip,
+			assertErr: errtest.ErrorEqual(driver.ErrSkip),
 		},
 		{
 			name:     "ping",
@@ -292,7 +330,7 @@ func TestConn(t *testing.T) {
 			haveCall: func(ctx context.Context, c *conn) (any, error) {
 				return nil, c.Ping(ctx)
 			},
-			wantErr: testError{},
+			assertErr: errtest.ErrorEqual(testError{}),
 		},
 		{
 			name:     "ping fallback",
@@ -300,6 +338,7 @@ func TestConn(t *testing.T) {
 			haveCall: func(ctx context.Context, c *conn) (any, error) {
 				return nil, c.Ping(ctx)
 			},
+			assertErr: errtest.NoError(),
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -309,7 +348,7 @@ func TestConn(t *testing.T) {
 			got, err := tt.haveCall(ctx, &conn{contextConn: tt.haveConn})
 
 			assert.Equal(t, tt.want, got)
-			assert.Equal(t, tt.wantErr, err)
+			tt.assertErr.Assert(t, err)
 			assert.Equal(t, tt.wantWaitEnded, w.ended.Load())
 		})
 	}
