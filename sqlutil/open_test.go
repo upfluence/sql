@@ -9,6 +9,8 @@ import (
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/upfluence/errors"
+	"github.com/upfluence/errors/errtest"
 
 	"github.com/upfluence/sql"
 	"github.com/upfluence/sql/backend/postgres"
@@ -104,7 +106,10 @@ func TestDBMiddlewareWrapsEachDatabase(t *testing.T) {
 	assert.Equal(t, []string{"SELECT 1"}, slave.dbs[0].queries)
 }
 
-const testDSN = "postgres://localhost/foo"
+const (
+	testDSN    = "postgres://localhost/foo"
+	testDriver = "postgres"
+)
 
 type contextDriver struct {
 	driver.Driver
@@ -138,8 +143,33 @@ func (m *recordingConnectorMiddleware) WrapConnector(d string, c driver.Connecto
 	return wrappedConnector{Connector: c}
 }
 
+var errOpenConnector = errors.New("connector failed")
+
+type failingContextDriver struct {
+	driver.Driver
+}
+
+func (failingContextDriver) OpenConnector(string) (driver.Connector, error) {
+	return nil, errOpenConnector
+}
+
 func init() {
 	stdsql.Register("sqlutil-context", contextDriver{})
+	stdsql.Register("sqlutil-failing-context", failingContextDriver{})
+}
+
+func errorMessage(msg string) errtest.ErrorAssertion {
+	return errtest.ErrorAssertionFunc(func(t testing.TB, err error) {
+		assert.EqualError(t, err, msg)
+	})
+}
+
+func openedDB(t *testing.T, db sql.DB) {
+	assert.NotNil(t, db)
+}
+
+func noDB(t *testing.T, db sql.DB) {
+	assert.Nil(t, db)
 }
 
 func TestWithConnectorMiddleware(t *testing.T) {
@@ -147,26 +177,47 @@ func TestWithConnectorMiddleware(t *testing.T) {
 		name       string
 		haveDriver string
 
-		wantErr       string
-		wantConnector driver.Connector
-		wantDriver    driver.Driver
+		assertDB       func(*testing.T, sql.DB)
+		assertErr      errtest.ErrorAssertion
+		wantDrivers    []string
+		wantConnectors []driver.Connector
+		wantStdDriver  driver.Driver
 	}{
 		{
-			name:          "postgres",
-			haveDriver:    "postgres",
-			wantConnector: dsnConnector{driver: &pq.Driver{}, dsn: testDSN},
-			wantDriver:    &pq.Driver{},
+			name:        "driver without context",
+			haveDriver:  testDriver,
+			assertDB:    openedDB,
+			assertErr:   errtest.NoError(),
+			wantDrivers: []string{testDriver},
+			wantConnectors: []driver.Connector{
+				dsnConnector{driver: &pq.Driver{}, dsn: testDSN},
+			},
+			wantStdDriver: &pq.Driver{},
 		},
 		{
-			name:          "driver context",
-			haveDriver:    "sqlutil-context",
-			wantConnector: dsnOnlyConnector{dsn: testDSN},
-			wantDriver:    contextDriver{},
+			name:        "driver context",
+			haveDriver:  "sqlutil-context",
+			assertDB:    openedDB,
+			assertErr:   errtest.NoError(),
+			wantDrivers: []string{"sqlutil-context"},
+			wantConnectors: []driver.Connector{
+				dsnOnlyConnector{dsn: testDSN},
+			},
+			wantStdDriver: contextDriver{},
+		},
+		{
+			name:       "connector error",
+			haveDriver: "sqlutil-failing-context",
+			assertDB:   noDB,
+			assertErr:  errtest.ErrorCause(errOpenConnector),
 		},
 		{
 			name:       "unknown driver",
 			haveDriver: "sqlutil-unknown",
-			wantErr:    `cannot open the database: sql: unknown driver "sqlutil-unknown" (forgotten import?)`,
+			assertDB:   noDB,
+			assertErr: errorMessage(
+				`cannot open the database: sql: unknown driver "sqlutil-unknown" (forgotten import?)`,
+			),
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -175,26 +226,48 @@ func TestWithConnectorMiddleware(t *testing.T) {
 				stdDrv driver.Driver
 			)
 
-			_, err := Open(
+			db, err := Open(
 				WithMaster(
 					tt.haveDriver,
 					testDSN,
 					WithConnectorMiddleware(&m),
-					WithStdDBCallback(func(db *stdsql.DB) { stdDrv = db.Driver() }),
+					WithStdDBCallback(func(db *stdsql.DB) {
+						stdDrv = db.Driver()
+
+						t.Cleanup(func() { assert.NoError(t, db.Close()) })
+					}),
 				),
 			)
 
-			if tt.wantErr != "" {
-				require.EqualError(t, err, tt.wantErr)
-				assert.Empty(t, m.drivers)
-
-				return
-			}
-
-			require.NoError(t, err)
-			assert.Equal(t, []string{tt.haveDriver}, m.drivers)
-			assert.Equal(t, []driver.Connector{tt.wantConnector}, m.connectors)
-			assert.Equal(t, tt.wantDriver, stdDrv)
+			tt.assertDB(t, db)
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.wantDrivers, m.drivers)
+			assert.Equal(t, tt.wantConnectors, m.connectors)
+			assert.Equal(t, tt.wantStdDriver, stdDrv)
 		})
 	}
+}
+
+func TestConnectorMiddlewaresOrder(t *testing.T) {
+	var first, second recordingConnectorMiddleware
+
+	_, err := Open(
+		WithMaster(
+			testDriver,
+			testDSN,
+			WithConnectorMiddleware(&first),
+			WithConnectorMiddleware(&second),
+		),
+	)
+
+	require.NoError(t, err)
+
+	connector := dsnConnector{driver: &pq.Driver{}, dsn: testDSN}
+
+	assert.Equal(t, []driver.Connector{connector}, first.connectors)
+	assert.Equal(
+		t,
+		[]driver.Connector{wrappedConnector{Connector: connector}},
+		second.connectors,
+	)
 }
