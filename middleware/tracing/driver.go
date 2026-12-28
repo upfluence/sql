@@ -88,7 +88,7 @@ func (c *connector) connect(ctx context.Context) (driver.Conn, error) {
 	}
 
 	if cc, ok := dc.(contextConn); ok {
-		return &conn{contextConn: cc}, nil
+		return wrapConn(cc), nil
 	}
 
 	return dc, nil
@@ -114,19 +114,74 @@ type contextConn interface {
 	driver.ConnBeginTx
 }
 
-// conn ends the wait span as soon as it gets a call. It implements the
-// other optional interfaces database/sql looks for and, when the wrapped
-// connection lacks one, behaves as database/sql does without it.
+// conn ends the wait span as soon as it gets a call. It implements
+// driver.NamedValueChecker and driver.Pinger and, when the wrapped connection
+// lacks one, behaves as database/sql does without it.
 type conn struct {
 	contextConn
 }
 
 var (
-	_ driver.SessionResetter   = (*conn)(nil)
-	_ driver.Validator         = (*conn)(nil)
 	_ driver.NamedValueChecker = (*conn)(nil)
 	_ driver.Pinger            = (*conn)(nil)
+
+	_ driver.SessionResetter = resetterConn{}
+	_ driver.Validator       = validatorConn{}
+	_ driver.SessionResetter = sessionConn{}
+	_ driver.Validator       = sessionConn{}
 )
+
+// wrapConn implements driver.SessionResetter and driver.Validator only when
+// cc does: database/sql keeps the connection of a transaction whose context
+// is canceled only when it implements both.
+func wrapConn(cc contextConn) driver.Conn {
+	var (
+		c = &conn{contextConn: cc}
+
+		r, isResetter  = cc.(driver.SessionResetter)
+		v, isValidator = cc.(driver.Validator)
+	)
+
+	switch {
+	case isResetter && isValidator:
+		return sessionConn{
+			resetterConn: resetterConn{conn: c, resetter: r},
+			validator:    v,
+		}
+	case isResetter:
+		return resetterConn{conn: c, resetter: r}
+	case isValidator:
+		return validatorConn{conn: c, validator: v}
+	}
+
+	return c
+}
+
+type resetterConn struct {
+	*conn
+
+	resetter driver.SessionResetter
+}
+
+func (c resetterConn) ResetSession(ctx context.Context) error {
+	return c.resetter.ResetSession(ctx) //nolint:wrapcheck
+}
+
+type validatorConn struct {
+	*conn
+
+	validator driver.Validator
+}
+
+func (c validatorConn) IsValid() bool { return c.validator.IsValid() }
+
+type sessionConn struct {
+	resetterConn
+
+	validator driver.Validator
+}
+
+func (c sessionConn) IsValid() bool { return c.validator.IsValid() }
 
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	endConnWait(ctx)
@@ -150,22 +205,6 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 	endConnWait(ctx)
 
 	return c.contextConn.BeginTx(ctx, opts) //nolint:wrapcheck
-}
-
-func (c *conn) ResetSession(ctx context.Context) error {
-	if r, ok := c.contextConn.(driver.SessionResetter); ok {
-		return r.ResetSession(ctx) //nolint:wrapcheck
-	}
-
-	return nil
-}
-
-func (c *conn) IsValid() bool {
-	if v, ok := c.contextConn.(driver.Validator); ok {
-		return v.IsValid()
-	}
-
-	return true
 }
 
 // CheckNamedValue returns driver.ErrSkip when the connection is not a

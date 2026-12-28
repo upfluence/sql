@@ -53,6 +53,20 @@ func (fullConn) IsValid() bool                            { return false }
 func (fullConn) CheckNamedValue(*driver.NamedValue) error { return testError{} }
 func (fullConn) Ping(context.Context) error               { return testError{} }
 
+// resetterOnlyConn only implements contextConn and driver.SessionResetter.
+type resetterOnlyConn struct {
+	contextOnlyConn
+}
+
+func (resetterOnlyConn) ResetSession(context.Context) error { return testError{} }
+
+// validatorOnlyConn only implements contextConn and driver.Validator.
+type validatorOnlyConn struct {
+	contextOnlyConn
+}
+
+func (validatorOnlyConn) IsValid() bool { return false }
+
 type fakeConnector struct {
 	driver.Connector
 
@@ -122,7 +136,7 @@ func TestConnectorClose(t *testing.T) {
 func TestConnectorConnect(t *testing.T) {
 	var (
 		errConnect = errors.Wrap(testError{}, "connect")
-		wrapped    = &conn{contextConn: fullConn{}}
+		wrapped    = wrapConn(fullConn{})
 
 		waitParent = record.SpanContext{
 			TraceID:    tracingtest.TraceID(42),
@@ -232,7 +246,7 @@ func TestConn(t *testing.T) {
 		name string
 
 		haveConn contextConn
-		haveCall func(context.Context, *conn) (any, error)
+		haveCall func(context.Context, driver.Conn) (any, error)
 
 		want          any
 		assertErr     errtest.ErrorAssertion
@@ -241,8 +255,8 @@ func TestConn(t *testing.T) {
 		{
 			name:     "exec",
 			haveConn: contextOnlyConn{},
-			haveCall: func(ctx context.Context, c *conn) (any, error) {
-				return c.ExecContext(ctx, insertQuery, nil)
+			haveCall: func(ctx context.Context, c driver.Conn) (any, error) {
+				return c.(driver.ExecerContext).ExecContext(ctx, insertQuery, nil)
 			},
 			assertErr:     errtest.ErrorEqual(testError{}),
 			wantWaitEnded: true,
@@ -250,8 +264,8 @@ func TestConn(t *testing.T) {
 		{
 			name:     "query",
 			haveConn: contextOnlyConn{},
-			haveCall: func(ctx context.Context, c *conn) (any, error) {
-				return c.QueryContext(ctx, selectQuery, nil)
+			haveCall: func(ctx context.Context, c driver.Conn) (any, error) {
+				return c.(driver.QueryerContext).QueryContext(ctx, selectQuery, nil)
 			},
 			assertErr:     errtest.ErrorEqual(testError{}),
 			wantWaitEnded: true,
@@ -259,8 +273,8 @@ func TestConn(t *testing.T) {
 		{
 			name:     "prepare",
 			haveConn: contextOnlyConn{},
-			haveCall: func(ctx context.Context, c *conn) (any, error) {
-				return c.PrepareContext(ctx, selectQuery)
+			haveCall: func(ctx context.Context, c driver.Conn) (any, error) {
+				return c.(driver.ConnPrepareContext).PrepareContext(ctx, selectQuery)
 			},
 			assertErr:     errtest.ErrorEqual(testError{}),
 			wantWaitEnded: true,
@@ -268,75 +282,58 @@ func TestConn(t *testing.T) {
 		{
 			name:     "begin",
 			haveConn: contextOnlyConn{},
-			haveCall: func(ctx context.Context, c *conn) (any, error) {
-				return c.BeginTx(ctx, driver.TxOptions{})
+			haveCall: func(ctx context.Context, c driver.Conn) (any, error) {
+				return c.(driver.ConnBeginTx).BeginTx(ctx, driver.TxOptions{})
 			},
 			assertErr:     errtest.ErrorEqual(testError{}),
 			wantWaitEnded: true,
 		},
 		{
 			name:     "reset session",
-			haveConn: fullConn{},
-			haveCall: func(ctx context.Context, c *conn) (any, error) {
-				return nil, c.ResetSession(ctx)
+			haveConn: resetterOnlyConn{},
+			haveCall: func(ctx context.Context, c driver.Conn) (any, error) {
+				return nil, c.(driver.SessionResetter).ResetSession(ctx)
 			},
 			assertErr: errtest.ErrorEqual(testError{}),
 		},
 		{
-			name:     "reset session fallback",
-			haveConn: contextOnlyConn{},
-			haveCall: func(ctx context.Context, c *conn) (any, error) {
-				return nil, c.ResetSession(ctx)
-			},
-			assertErr: errtest.NoError(),
-		},
-		{
 			name:     "is valid",
 			haveConn: fullConn{},
-			haveCall: func(_ context.Context, c *conn) (any, error) {
-				return c.IsValid(), nil
+			haveCall: func(_ context.Context, c driver.Conn) (any, error) {
+				return c.(driver.Validator).IsValid(), nil
 			},
 			want:      false,
 			assertErr: errtest.NoError(),
 		},
 		{
-			name:     "is valid fallback",
-			haveConn: contextOnlyConn{},
-			haveCall: func(_ context.Context, c *conn) (any, error) {
-				return c.IsValid(), nil
-			},
-			want:      true,
-			assertErr: errtest.NoError(),
-		},
-		{
 			name:     "check named value",
 			haveConn: fullConn{},
-			haveCall: func(_ context.Context, c *conn) (any, error) {
-				return nil, c.CheckNamedValue(&driver.NamedValue{})
+			haveCall: func(_ context.Context, c driver.Conn) (any, error) {
+				return nil, c.(driver.NamedValueChecker).CheckNamedValue(&driver.NamedValue{})
 			},
 			assertErr: errtest.ErrorEqual(testError{}),
 		},
 		{
 			name:     "check named value skipped",
 			haveConn: contextOnlyConn{},
-			haveCall: func(_ context.Context, c *conn) (any, error) {
-				return nil, c.CheckNamedValue(&driver.NamedValue{})
+			haveCall: func(_ context.Context, c driver.Conn) (any, error) {
+				return nil, c.(driver.NamedValueChecker).CheckNamedValue(&driver.NamedValue{})
 			},
 			assertErr: errtest.ErrorEqual(driver.ErrSkip),
 		},
 		{
 			name:     "ping",
 			haveConn: fullConn{},
-			haveCall: func(ctx context.Context, c *conn) (any, error) {
-				return nil, c.Ping(ctx)
+			haveCall: func(ctx context.Context, c driver.Conn) (any, error) {
+				return nil, c.(driver.Pinger).Ping(ctx)
 			},
 			assertErr: errtest.ErrorEqual(testError{}),
 		},
 		{
 			name:     "ping fallback",
 			haveConn: contextOnlyConn{},
-			haveCall: func(ctx context.Context, c *conn) (any, error) {
-				return nil, c.Ping(ctx)
+			haveCall: func(ctx context.Context, c driver.Conn) (any, error) {
+				return nil, c.(driver.Pinger).Ping(ctx)
 			},
 			assertErr: errtest.NoError(),
 		},
@@ -345,11 +342,41 @@ func TestConn(t *testing.T) {
 			w := &connWait{span: tracing.NoopSpan}
 			ctx := context.WithValue(t.Context(), connWaitKey{}, w)
 
-			got, err := tt.haveCall(ctx, &conn{contextConn: tt.haveConn})
+			got, err := tt.haveCall(ctx, wrapConn(tt.haveConn))
 
 			assert.Equal(t, tt.want, got)
 			tt.assertErr.Assert(t, err)
 			assert.Equal(t, tt.wantWaitEnded, w.ended.Load())
+		})
+	}
+}
+
+func TestWrapConnSessionInterfaces(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		haveConn contextConn
+
+		wantResetter  bool
+		wantValidator bool
+	}{
+		{name: "neither", haveConn: contextOnlyConn{}},
+		{name: "resetter", haveConn: resetterOnlyConn{}, wantResetter: true},
+		{name: "validator", haveConn: validatorOnlyConn{}, wantValidator: true},
+		{
+			name:          "both",
+			haveConn:      fullConn{},
+			wantResetter:  true,
+			wantValidator: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := wrapConn(tt.haveConn)
+
+			_, isResetter := c.(driver.SessionResetter)
+			_, isValidator := c.(driver.Validator)
+
+			assert.Equal(t, tt.wantResetter, isResetter)
+			assert.Equal(t, tt.wantValidator, isValidator)
 		})
 	}
 }
