@@ -108,7 +108,7 @@ func beginTx(t *testing.T, db sql.DB) sql.Tx {
 func exec(ctx context.Context, q sql.Queryer, query string) error {
 	_, err := q.Exec(ctx, query, 42)
 
-	return err
+	return err //nolint:wrapcheck
 }
 
 func execInsert(t *testing.T, db sql.DB) error {
@@ -116,13 +116,13 @@ func execInsert(t *testing.T, db sql.DB) error {
 }
 
 func queryRow(t *testing.T, db sql.DB) error {
-	return db.QueryRow(t.Context(), selectQuery, 42).Scan()
+	return db.QueryRow(t.Context(), selectQuery, 42).Scan() //nolint:wrapcheck
 }
 
 func query(t *testing.T, db sql.DB) error {
 	_, err := db.Query(t.Context(), selectQuery, 42)
 
-	return err
+	return err //nolint:wrapcheck
 }
 
 func openCursor(t *testing.T, db sql.DB) sql.Cursor {
@@ -136,7 +136,7 @@ func openCursor(t *testing.T, db sql.DB) sql.Cursor {
 }
 
 func scrollCursor(t *testing.T, db sql.DB) error {
-	return sql.ScrollCursor(
+	return sql.ScrollCursor( //nolint:wrapcheck
 		openCursor(t, db),
 		func(s sql.Scanner) error { return s.Scan() },
 	)
@@ -377,7 +377,7 @@ func TestMiddleware(t *testing.T) {
 			haveCall: func(t *testing.T, db sql.DB) error {
 				_, err := db.BeginTx(t.Context(), sql.TxOptions{})
 
-				return err
+				return err //nolint:wrapcheck
 			},
 			assertErr: errtest.ErrorEqual(testError{}),
 			wantSpans: []record.Span{

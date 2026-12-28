@@ -120,8 +120,8 @@ func TestConnectorClose(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			c, ok := NewFactory(spantest.NewRecorder().Tracer).
-				WrapConnector("sqltest", tt.haveConnector).(io.Closer)
+			f := NewFactory(spantest.NewRecorder().Tracer)
+			c, ok := f.WrapConnector("sqltest", tt.haveConnector).(io.Closer)
 
 			require.True(t, ok)
 
