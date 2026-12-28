@@ -40,7 +40,9 @@ func (i *dbInput) openStdDB() (*stdsql.DB, error) {
 }
 
 // openConnector returns the connector stdsql.Open would use. database/sql
-// only exposes the registered drivers through the databases it opens.
+// only exposes the registered drivers through the databases it opens, so a
+// driver.DriverContext builds a first connector, closed right away, before
+// the one returned.
 func openConnector(driverName, dsn string) (driver.Connector, error) {
 	db, err := stdsql.Open(driverName, dsn)
 

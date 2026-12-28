@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/upfluence/errors"
 	"github.com/upfluence/errors/errtest"
+	"github.com/upfluence/tracing"
 
 	"github.com/upfluence/sql"
 	"github.com/upfluence/sql/backend/postgres"
@@ -270,4 +271,22 @@ func TestConnectorMiddlewaresOrder(t *testing.T) {
 		[]driver.Connector{wrappedConnector{Connector: connector}},
 		second.connectors,
 	)
+}
+
+func TestWithNoopTracer(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		haveTracer tracing.Tracer
+	}{
+		{name: "nil tracer"},
+		{name: "noop tracer", haveTracer: tracing.NoopTracer},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var b builder
+
+			WithTracer(tt.haveTracer)(&b)
+
+			assert.Equal(t, builder{}, b)
+		})
+	}
 }
