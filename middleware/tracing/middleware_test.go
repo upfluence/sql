@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -321,7 +322,7 @@ func TestMiddleware(t *testing.T) {
 			haveCall:  scrollCursor,
 			assertErr: errtest.ErrorEqual(testError{}),
 			wantSpans: []record.Span{
-				querySpan(returnedRows(1), spantest.WithError(testError{})),
+				querySpan(returnedRows(2), spantest.WithError(testError{})),
 			},
 		},
 		{
@@ -339,15 +340,20 @@ func TestMiddleware(t *testing.T) {
 			},
 		},
 		{
-			name: "query err before the end",
+			name: "query err before the end keeps the span open",
 			haveDB: cursorDB(
 				&static.MultipleCursor{Scanners: []static.Scanner{{}}},
 			),
 			haveCall: func(t *testing.T, db sql.DB) error {
-				return openCursor(t, db).Err()
+				c := openCursor(t, db)
+				err := c.Err()
+
+				c.Next()
+
+				return errors.Combine(err, c.Close())
 			},
 			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{querySpan(returnedRows(0))},
+			wantSpans: []record.Span{querySpan(returnedRows(1))},
 		},
 		{
 			name: "query close error",
@@ -561,4 +567,40 @@ func TestSystemName(t *testing.T) {
 			assert.Equal(t, tt.want, systemName(tt.haveDriver))
 		})
 	}
+}
+
+func TestTxContextDone(t *testing.T) {
+	var (
+		r  = spantest.NewRecorder()
+		db = NewFactory(r.Tracer).Wrap(&static.DB{Tx: &static.Tx{}})
+
+		ctx, cancel = context.WithCancel(t.Context())
+	)
+
+	tx, err := db.BeginTx(ctx, sql.TxOptions{})
+
+	require.NoError(t, err)
+
+	cancel()
+
+	// database/sql rolls back on its own, the span ends asynchronously.
+	require.Eventually(
+		t,
+		func() bool { return len(r.Spans()) == 1 },
+		time.Second,
+		time.Millisecond,
+	)
+
+	require.NoError(t, tx.Rollback(), "ignored once ended")
+	assert.Equal(
+		t,
+		[]record.Span{
+			txSpan(
+				"rollback",
+				spantest.SpanContext(1, 1),
+				spantest.WithError(context.Canceled),
+			),
+		},
+		r.Spans(),
+	)
 }

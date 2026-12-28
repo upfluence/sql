@@ -195,14 +195,15 @@ func (d *db) BeginTx(ctx context.Context, opts sql.TxOptions) (sql.Tx, error) {
 		return nil, err //nolint:wrapcheck
 	}
 
-	return &tx{
-		queryer: queryer{
+	return newTx(
+		ctx,
+		queryer{
 			Queryer:    rawTx,
 			instrument: d.instrument,
 			scope:      &txScope{parent: parent, span: span},
 		},
-		tx: rawTx,
-	}, nil
+		rawTx,
+	), nil
 }
 
 type instrument struct {

@@ -8,7 +8,8 @@ import (
 )
 
 // cursor ends the span once the rows are consumed, an error occurs or the
-// cursor is closed, whichever comes first.
+// cursor is closed, whichever comes first. It counts the rows returned by
+// Next, scanned or not.
 type cursor struct {
 	sql.Cursor
 
@@ -27,8 +28,6 @@ func (c *cursor) Scan(vs ...any) error {
 
 	if err != nil {
 		c.finish(err)
-	} else {
-		c.rows++
 	}
 
 	return err //nolint:wrapcheck
@@ -37,7 +36,9 @@ func (c *cursor) Scan(vs ...any) error {
 func (c *cursor) Next() bool {
 	next := c.Cursor.Next()
 
-	if !next {
+	if next {
+		c.rows++
+	} else {
 		c.finish(c.Cursor.Err())
 	}
 
@@ -47,7 +48,10 @@ func (c *cursor) Next() bool {
 func (c *cursor) Err() error {
 	err := c.Cursor.Err()
 
-	c.finish(err)
+	// A nil error does not tell whether the rows are consumed.
+	if err != nil {
+		c.finish(err)
+	}
 
 	return err //nolint:wrapcheck
 }
